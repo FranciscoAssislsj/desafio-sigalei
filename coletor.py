@@ -3,10 +3,13 @@
 import html
 import json
 import re
+import subprocess
 import time
 from datetime import date, datetime
+from pathlib import Path
 from urllib.parse import quote
 
+import pymupdf
 import requests
 
 # ------------------------------------------------------------------
@@ -15,6 +18,9 @@ import requests
 
 URL_MACAPA = "https://macapa.ap.gov.br"
 URL_FORTALEZA = "https://diariooficial.fortaleza.ce.gov.br"
+
+# Onde os PDFs baixados ficam guardados (não vai para o GitHub: está no .gitignore)
+PASTA_PDFS = Path("pdfs")
 
 # Quanto esperar (em segundos) antes de cada tentativa de um pedido.
 # Se a 1ª tentativa falhar, esperamos cada vez mais antes de tentar de novo.
@@ -278,11 +284,92 @@ def montar_edicao_fortaleza(item):
 
 
 # ------------------------------------------------------------------
+# PDF e texto
+# ------------------------------------------------------------------
+
+def baixar_pdf(edicao):
+    """Baixa o PDF só se ainda não estiver no disco. Devolve o caminho do arquivo.
+
+    Exemplo de caminho: pdfs/macapa/2026-10-09_5392_normal.pdf
+    """
+    nome = edicao["data"] + "_" + edicao["numero"] + "_" + edicao["tipo"] + ".pdf"
+    caminho = PASTA_PDFS / edicao["fonte"] / nome
+
+    # "Cache": se já baixamos antes, não baixa de novo.
+    # Assim, se a coleta parar no meio, dá para continuar de onde parou.
+    if not caminho.exists():
+        caminho.parent.mkdir(parents=True, exist_ok=True)  # cria a pasta, se não existir
+        resposta = requisitar("GET", edicao["url"], "pdf")
+        caminho.write_bytes(resposta.content)  # grava o PDF no disco
+    return caminho
+
+
+def extrair_texto(caminho_pdf):
+    """Extrai o texto de todas as páginas. Devolve (texto, total_de_paginas, paginas_com_ocr).
+
+    As páginas ficam separadas pelo caractere \\f (quebra de página).
+
+    Macapá publica PDFs escaneados: alguns já têm texto embutido, outros são
+    só imagem. Se uma página vier quase sem texto, usamos OCR nela.
+    """
+    textos_das_paginas = []
+    paginas_com_ocr = 0
+
+    documento = pymupdf.open(caminho_pdf)
+    for pagina in documento:
+        texto = pagina.get_text()  # tenta ler o texto que já está no PDF
+
+        # Menos de 100 letras numa página de diário = provavelmente é só imagem.
+        if len(texto.strip()) < 100:
+            texto = ler_com_ocr(pagina)
+            paginas_com_ocr = paginas_com_ocr + 1
+
+        textos_das_paginas.append(texto)
+    total_de_paginas = len(documento)
+    documento.close()
+
+    # Junta as páginas num texto só, com \f entre uma página e outra.
+    return "\f".join(textos_das_paginas), total_de_paginas, paginas_com_ocr
+
+
+def ler_com_ocr(pagina):
+    """Transforma a página em imagem e pede para o Tesseract ler o texto.
+
+    O Tesseract precisa estar instalado e no PATH. Chamamos o programa
+    direto porque ele mantém as colunas do diário na ordem certa
+    (o OCR embutido do PyMuPDF misturava as colunas).
+    """
+    # 1. "Fotografa" a página em 300 dpi (boa nitidez para o OCR) e gera um PNG.
+    imagem_png = pagina.get_pixmap(dpi=300).tobytes("png")
+
+    # 2. Roda o programa tesseract, como se fosse no terminal:
+    #    "-" "-" = lê a imagem da entrada e escreve o texto na saída; "-l por" = português.
+    resultado = subprocess.run(
+        ["tesseract", "-", "-", "-l", "por"],
+        input=imagem_png,
+        capture_output=True,
+        check=True,  # se o tesseract der erro, o Python para e avisa
+    )
+    return resultado.stdout.decode("utf-8")
+
+
+# ------------------------------------------------------------------
 # Teste rápido (temporário): roda só quando executamos "python coletor.py"
 # ------------------------------------------------------------------
 
 if __name__ == "__main__":
-    edicoes = listar_fortaleza(date(2026, 9, 28), date(2026, 11, 26))
-    for edicao in edicoes:
-        print(edicao["data"], edicao["numero"], edicao["tipo"], edicao["tipo_original"])
-    print("Total:", len(edicoes))
+    # Uma edição de cada fonte. A 5392 de Macapá é só imagem: vai usar OCR.
+    testes = [
+        {"fonte": "fortaleza", "data": "2026-11-25", "numero": "18444", "tipo": "normal",
+         "url": URL_FORTALEZA + "/api/nodes/6ae932f6-9dce-44a0-a932-f69dce24a09f/content?name="
+                + quote("25112026 - 18444.pdf")},
+        {"fonte": "macapa", "data": "2026-10-09", "numero": "5392", "tipo": "normal",
+         "url": URL_MACAPA + "/portal/wp-content/uploads/2026/10/Diario-Oficial-5392-09.10.2026.pdf"},
+    ]
+    for edicao in testes:
+        caminho = baixar_pdf(edicao)
+        texto, total, com_ocr = extrair_texto(caminho)
+        print("=" * 60)
+        print(caminho, "|", total, "páginas |", com_ocr, "com OCR |", len(texto), "caracteres")
+        print("--- começo da página 1 ---")
+        print(texto[:500])
