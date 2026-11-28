@@ -1,5 +1,14 @@
-"""Coleta os diários oficiais de Macapá (AP) e Fortaleza (CE) num intervalo de datas."""
+"""Coleta os diários oficiais de Macapá (AP) e Fortaleza (CE) num intervalo de datas.
 
+Como usar:
+    python coletor.py --inicio 2026-09-28 --fim 2026-11-26
+    python coletor.py --inicio 2026-09-28 --fim 2026-11-26 --fonte macapa
+
+Cada edição vira uma linha no arquivo dados/edicoes.jsonl.
+Se rodar de novo, só coleta as edições que ainda não estão no arquivo.
+"""
+
+import argparse
 import html
 import json
 import re
@@ -8,6 +17,7 @@ import time
 from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 import pymupdf
 import requests
@@ -21,6 +31,12 @@ URL_FORTALEZA = "https://diariooficial.fortaleza.ce.gov.br"
 
 # Onde os PDFs baixados ficam guardados (não vai para o GitHub: está no .gitignore)
 PASTA_PDFS = Path("pdfs")
+
+# O resultado da coleta: uma edição por linha (este vai para o GitHub)
+ARQUIVO_SAIDA = Path("dados/edicoes.jsonl")
+
+# Horário de Brasília, para o campo "coletado_em" (ex.: 2026-11-28T21:13:01-03:00)
+FUSO_BRASILIA = ZoneInfo("America/Sao_Paulo")
 
 # Quanto esperar (em segundos) antes de cada tentativa de um pedido.
 # Se a 1ª tentativa falhar, esperamos cada vez mais antes de tentar de novo.
@@ -354,22 +370,69 @@ def ler_com_ocr(pagina):
 
 
 # ------------------------------------------------------------------
-# Teste rápido (temporário): roda só quando executamos "python coletor.py"
+# Arquivo de saída
 # ------------------------------------------------------------------
 
+def urls_ja_coletadas():
+    """Lê o arquivo de saída (se existir) e devolve as URLs que já estão lá.
+
+    Serve para não coletar a mesma edição duas vezes quando rodamos de novo.
+    """
+    urls = set()
+    if ARQUIVO_SAIDA.exists():
+        with open(ARQUIVO_SAIDA, encoding="utf-8") as arquivo:
+            for linha in arquivo:
+                edicao = json.loads(linha)
+                urls.add(edicao["url"])
+    return urls
+
+
+# ------------------------------------------------------------------
+# Programa principal
+# ------------------------------------------------------------------
+
+def main():
+    # 1. Lê o que foi digitado no terminal: --inicio, --fim e (opcional) --fonte.
+    #    type=date.fromisoformat transforma "2026-09-28" numa data de verdade.
+    parser = argparse.ArgumentParser(description="Coleta diários oficiais de Macapá e Fortaleza.")
+    parser.add_argument("--inicio", type=date.fromisoformat, required=True, help="data inicial, ex.: 2026-09-28")
+    parser.add_argument("--fim", type=date.fromisoformat, required=True, help="data final, ex.: 2026-11-26")
+    parser.add_argument("--fonte", choices=["macapa", "fortaleza"], help="coletar só uma fonte")
+    args = parser.parse_args()
+
+    # 2. Lista as edições de cada fonte (sem --fonte, faz as duas).
+    edicoes = []
+    if args.fonte is None or args.fonte == "macapa":
+        edicoes = edicoes + listar_macapa(args.inicio, args.fim)
+    if args.fonte is None or args.fonte == "fortaleza":
+        edicoes = edicoes + listar_fortaleza(args.inicio, args.fim)
+    print(f"{len(edicoes)} edições listadas")
+
+    # 3. Para cada edição que ainda não está no arquivo: baixa, extrai o texto e grava.
+    ARQUIVO_SAIDA.parent.mkdir(exist_ok=True)  # cria a pasta "dados", se não existir
+    ja_coletadas = urls_ja_coletadas()
+
+    # "a" = append: escreve no FIM do arquivo, sem apagar o que já estava lá.
+    with open(ARQUIVO_SAIDA, "a", encoding="utf-8") as saida:
+        for edicao in edicoes:
+            if edicao["url"] in ja_coletadas:
+                continue  # já coletada numa rodada anterior: pula
+
+            print(f"coletando {edicao['fonte']} {edicao['numero']} {edicao['data']} ({edicao['tipo']})")
+            caminho_pdf = baixar_pdf(edicao)
+            texto, paginas, paginas_ocr = extrair_texto(caminho_pdf)
+
+            # Completa o dicionário da edição com o texto e as informações da coleta.
+            edicao["texto"] = texto
+            edicao["paginas"] = paginas
+            edicao["paginas_ocr"] = paginas_ocr  # quantas páginas vieram do OCR (texto menos confiável)
+            edicao["coletado_em"] = datetime.now(FUSO_BRASILIA).isoformat(timespec="seconds")
+
+            # Uma linha = um JSON. ensure_ascii=False mantém os acentos legíveis (á em vez de á).
+            saida.write(json.dumps(edicao, ensure_ascii=False) + "\n")
+            saida.flush()  # grava já no disco: se o programa cair, o que foi coletado não se perde
+
+
+# Só roda o main() quando executamos "python coletor.py" no terminal.
 if __name__ == "__main__":
-    # Uma edição de cada fonte. A 5392 de Macapá é só imagem: vai usar OCR.
-    testes = [
-        {"fonte": "fortaleza", "data": "2026-11-25", "numero": "18444", "tipo": "normal",
-         "url": URL_FORTALEZA + "/api/nodes/6ae932f6-9dce-44a0-a932-f69dce24a09f/content?name="
-                + quote("25112026 - 18444.pdf")},
-        {"fonte": "macapa", "data": "2026-10-09", "numero": "5392", "tipo": "normal",
-         "url": URL_MACAPA + "/portal/wp-content/uploads/2026/10/Diario-Oficial-5392-09.10.2026.pdf"},
-    ]
-    for edicao in testes:
-        caminho = baixar_pdf(edicao)
-        texto, total, com_ocr = extrair_texto(caminho)
-        print("=" * 60)
-        print(caminho, "|", total, "páginas |", com_ocr, "com OCR |", len(texto), "caracteres")
-        print("--- começo da página 1 ---")
-        print(texto[:500])
+    main()
