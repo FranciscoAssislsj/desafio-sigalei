@@ -5,6 +5,7 @@ import json
 import re
 import time
 from datetime import date, datetime
+from urllib.parse import quote
 
 import requests
 
@@ -13,6 +14,7 @@ import requests
 # ------------------------------------------------------------------
 
 URL_MACAPA = "https://macapa.ap.gov.br"
+URL_FORTALEZA = "https://diariooficial.fortaleza.ce.gov.br"
 
 # Quanto esperar (em segundos) antes de cada tentativa de um pedido.
 # Se a 1ª tentativa falhar, esperamos cada vez mais antes de tentar de novo.
@@ -179,11 +181,108 @@ def montar_edicao_macapa(item):
 
 
 # ------------------------------------------------------------------
+# Fortaleza
+#
+# O site é um app em React que busca os dados numa API JSON:
+#   POST /api/search  {"ano": "2026", "mes": "11", "page": 1, ...}
+# Não precisa de token nem cookie. A resposta vem em páginas.
+#
+# Armadilha: a fonte tem reenvios do mesmo arquivo com outro nome
+# ("18438.pdf" e "18438 (1).pdf", mesmo tamanho). Guardamos só um.
+# ------------------------------------------------------------------
+
+def listar_fortaleza(data_inicio, data_fim):
+    # 1. Se o site passar a exigir captcha, paramos. Não vamos tentar burlar.
+    captcha = requisitar("GET", URL_FORTALEZA + "/api/captcha-required", "json").json()
+    if captcha["required"]:
+        raise RuntimeError("Fortaleza passou a exigir captcha. Coleta interrompida: registre o ocorrido.")
+
+    edicoes = []
+    ja_vistas = set()  # "caderninho" das edições já guardadas, para achar reenvios
+
+    # 2. Para cada mês, pede página por página até acabar.
+    for ano, mes in listar_meses(data_inicio, data_fim):
+        pagina = 1
+        while True:
+            resultado = buscar_pagina_fortaleza(ano, mes, pagina)
+            print(f"fortaleza {mes:02d}/{ano} pág {pagina}: {len(resultado['entries'])} itens")
+
+            for item in resultado["entries"]:
+                edicao, tamanho = montar_edicao_fortaleza(item["entry"])
+
+                # 3. Guarda só as edições cuja DATA está dentro do intervalo.
+                data_edicao = date.fromisoformat(edicao["data"])
+                if data_edicao < data_inicio or data_edicao > data_fim:
+                    continue  # fora do intervalo: pula para o próximo item
+
+                # 4. Mesmo número + mesmo tipo + mesmo tamanho = reenvio. Pula.
+                chave = (edicao["numero"], edicao["tipo"], tamanho)
+                if chave in ja_vistas:
+                    print(f"  ignorando reenvio: {edicao['tipo_original']}")
+                    continue
+                ja_vistas.add(chave)
+                edicoes.append(edicao)
+
+            # Ainda tem página? Se não, acabou este mês.
+            if not resultado["pagination"]["hasMoreItems"]:
+                break
+            pagina = pagina + 1
+
+    return edicoes
+
+
+def buscar_pagina_fortaleza(ano, mes, pagina):
+    """Faz o mesmo POST que o site faz ao pesquisar um mês. Devolve a parte "list"."""
+    corpo = {
+        "ano": str(ano),
+        "mes": f"{mes:02d}",  # 9 -> "09"
+        "nrDom": "",
+        "conteudo": "",
+        "captcha": "",
+        "page": pagina,
+        "pageSize": 30,
+    }
+    resposta = requisitar("POST", URL_FORTALEZA + "/api/search", "json", json=corpo)
+    return resposta.json()["list"]
+
+
+def montar_edicao_fortaleza(item):
+    """Converte um item da API no nosso formato. Devolve (edicao, tamanho_do_arquivo).
+
+    Exemplo de item:
+      {"id": "6ae932f6-...", "name": "25112026 - 18444.pdf", "nrDiarioOficial": "18444",
+       "dataPublicacao": "2026-11-25T00:00:00", "sizeInBytes": 1168373}
+    """
+    numero = item["nrDiarioOficial"]
+    nome_arquivo = item["name"]
+
+    # Descobre o tipo olhando o número e o nome do arquivo.
+    if numero.endswith("s") or "suplem" in nome_arquivo.lower():
+        tipo = "suplemento"
+        numero = numero.rstrip("s")  # "18243s" -> "18243"
+    elif "extra" in nome_arquivo.lower():
+        tipo = "extra"
+    else:
+        tipo = "normal"
+
+    edicao = {
+        "fonte": "fortaleza",
+        "data": item["dataPublicacao"][:10],  # pega os 10 primeiros: "2026-11-25T00:00:00" -> "2026-11-25"
+        "numero": numero,
+        "tipo": tipo,
+        "tipo_original": nome_arquivo,
+        # Endereço do PDF, igual ao que o site usa. O quote() troca espaços por %20.
+        "url": URL_FORTALEZA + "/api/nodes/" + item["id"] + "/content?name=" + quote(nome_arquivo),
+    }
+    return edicao, item["sizeInBytes"]
+
+
+# ------------------------------------------------------------------
 # Teste rápido (temporário): roda só quando executamos "python coletor.py"
 # ------------------------------------------------------------------
 
 if __name__ == "__main__":
-    edicoes = listar_macapa(date(2026, 9, 28), date(2026, 11, 26))
+    edicoes = listar_fortaleza(date(2026, 9, 28), date(2026, 11, 26))
     for edicao in edicoes:
-        print(edicao["data"], edicao["numero"], edicao["tipo"], edicao["url"])
+        print(edicao["data"], edicao["numero"], edicao["tipo"], edicao["tipo_original"])
     print("Total:", len(edicoes))
