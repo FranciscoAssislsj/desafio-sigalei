@@ -44,6 +44,7 @@ O coletor grava o intervalo em `dados/intervalo.json`, que o verificador lê. Op
 
 - **Paralelismo:** para coletar muitos diários, poria o OCR (~55 dos 70 min) numa fila com workers.
 - Usar a confiança do Tesseract para marcar páginas suspeitas.
+- Calibrar o limite de palavras comuns com mais edições: nas 78 atuais, o texto bom fica entre 23% e 36%, e usei 15% como folga.
 - Conferir a contagem com o RSS de Macapá e usar feriados municipais, para o aviso de dia útil virar erro.
 
 ## O que quebraria primeiro
