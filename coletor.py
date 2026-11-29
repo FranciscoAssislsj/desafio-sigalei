@@ -1,10 +1,13 @@
 """Coleta os diários oficiais de Macapá (AP) e Fortaleza (CE) num intervalo de datas.
 
 Como usar:
-    python coletor.py --inicio 2026-09-28 --fim 2026-11-26
-    python coletor.py --inicio 2026-09-28 --fim 2026-11-26 --fonte macapa
+    python coletor.py                       # últimos 60 dias, contando hoje
+    python coletor.py --dias 30             # outra janela
+    python coletor.py --fonte macapa        # só uma fonte
+    python coletor.py --inicio 2026-09-30 --fim 2026-11-28   # intervalo fixo
 
 Cada edição vira uma linha no arquivo dados/edicoes.jsonl.
+O intervalo usado fica em dados/intervalo.json (o verificar.py lê de lá).
 Se rodar de novo, só coleta as edições que ainda não estão no arquivo.
 """
 
@@ -14,7 +17,7 @@ import json
 import re
 import subprocess
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -34,6 +37,7 @@ PASTA_PDFS = Path("pdfs")
 
 # O resultado da coleta: uma edição por linha (este vai para o GitHub)
 ARQUIVO_SAIDA = Path("dados/edicoes.jsonl")
+ARQUIVO_INTERVALO = Path("dados/intervalo.json")
 
 # Horário de Brasília, para o campo "coletado_em" (ex.: 2026-11-28T21:13:01-03:00)
 FUSO_BRASILIA = ZoneInfo("America/Sao_Paulo")
@@ -392,23 +396,35 @@ def urls_ja_coletadas():
 # ------------------------------------------------------------------
 
 def main():
-    # 1. Lê o que foi digitado no terminal: --inicio, --fim e (opcional) --fonte.
-    #    type=date.fromisoformat transforma "2026-09-28" numa data de verdade.
+    # 1. Lê o que foi digitado no terminal. Tudo é opcional:
+    #    sem nada, coleta os últimos 60 dias contando hoje (horário de Brasília).
+    #    type=date.fromisoformat transforma "2026-09-30" numa data de verdade.
     parser = argparse.ArgumentParser(description="Coleta diários oficiais de Macapá e Fortaleza.")
-    parser.add_argument("--inicio", type=date.fromisoformat, required=True, help="data inicial, ex.: 2026-09-28")
-    parser.add_argument("--fim", type=date.fromisoformat, required=True, help="data final, ex.: 2026-11-26")
+    parser.add_argument("--dias", type=int, default=60, help="tamanho da janela em dias (padrão: 60)")
+    parser.add_argument("--inicio", type=date.fromisoformat, help="data inicial fixa, ex.: 2026-09-30")
+    parser.add_argument("--fim", type=date.fromisoformat, help="data final fixa (padrão: hoje)")
     parser.add_argument("--fonte", choices=["macapa", "fortaleza"], help="coletar só uma fonte")
     args = parser.parse_args()
 
-    # 2. Lista as edições de cada fonte (sem --fonte, faz as duas).
+    # 2. Calcula o intervalo. "60 dias contando hoje": hoje e os 59 dias anteriores.
+    #    Ex.: fim = 28/11 -> inicio = 28/11 - 59 dias = 30/09.
+    fim = args.fim or datetime.now(FUSO_BRASILIA).date()
+    inicio = args.inicio or fim - timedelta(days=args.dias - 1)
+    print(f"Intervalo: {inicio} a {fim}")
+
+    # Guarda o intervalo para o verificar.py (e para conferir o README).
+    ARQUIVO_INTERVALO.parent.mkdir(exist_ok=True)
+    ARQUIVO_INTERVALO.write_text(json.dumps({"inicio": inicio.isoformat(), "fim": fim.isoformat()}), encoding="utf-8")
+
+    # 3. Lista as edições de cada fonte (sem --fonte, faz as duas).
     edicoes = []
     if args.fonte is None or args.fonte == "macapa":
-        edicoes = edicoes + listar_macapa(args.inicio, args.fim)
+        edicoes = edicoes + listar_macapa(inicio, fim)
     if args.fonte is None or args.fonte == "fortaleza":
-        edicoes = edicoes + listar_fortaleza(args.inicio, args.fim)
+        edicoes = edicoes + listar_fortaleza(inicio, fim)
     print(f"{len(edicoes)} edições listadas")
 
-    # 3. Para cada edição que ainda não está no arquivo: baixa, extrai o texto e grava.
+    # 4. Para cada edição que ainda não está no arquivo: baixa, extrai o texto e grava.
     ARQUIVO_SAIDA.parent.mkdir(exist_ok=True)  # cria a pasta "dados", se não existir
     ja_coletadas = urls_ja_coletadas()
 

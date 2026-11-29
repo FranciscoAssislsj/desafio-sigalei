@@ -1,8 +1,9 @@
 """Verifica se a coleta em dados/edicoes.jsonl está completa e utilizável.
 
 Como usar:
-    python verificar.py --inicio 2026-09-28 --fim 2026-11-26
-    python verificar.py --inicio 2026-09-28 --fim 2026-11-26 --arquivo dados/sabotado.jsonl
+    python verificar.py                     # usa o intervalo da última coleta (dados/intervalo.json)
+    python verificar.py --arquivo outro.jsonl
+    python verificar.py --inicio 2026-09-30 --fim 2026-11-28   # intervalo fixo
 
 ERRO  = problema de verdade. Se houver algum, o script termina com código 1.
 AVISO = algo para uma pessoa conferir (foi feriado? a edição saiu depois?).
@@ -217,16 +218,28 @@ def imprimir_resumo(edicoes_da_fonte, fonte):
 
 def main():
     parser = argparse.ArgumentParser(description="Verifica a coleta de diários oficiais.")
-    parser.add_argument("--inicio", type=date.fromisoformat, required=True)
-    parser.add_argument("--fim", type=date.fromisoformat, required=True)
+    parser.add_argument("--inicio", type=date.fromisoformat, help="padrão: o da última coleta")
+    parser.add_argument("--fim", type=date.fromisoformat, help="padrão: o da última coleta")
     parser.add_argument("--arquivo", default="dados/edicoes.jsonl")
+    parser.add_argument("--intervalo", default="dados/intervalo.json", help="intervalo gravado pelo coletor.py")
     args = parser.parse_args()
 
+    # Sem --inicio/--fim, usa o mesmo intervalo que o coletor.py usou.
+    inicio, fim = args.inicio, args.fim
+    if inicio is None or fim is None:
+        try:
+            with open(args.intervalo, encoding="utf-8") as arquivo:
+                gravado = json.load(arquivo)
+        except FileNotFoundError:
+            sys.exit(f"{args.intervalo} não existe: rode o coletor.py antes ou passe --inicio e --fim")
+        inicio = inicio or date.fromisoformat(gravado["inicio"])
+        fim = fim or date.fromisoformat(gravado["fim"])
+
     todas = ler_edicoes(args.arquivo)
-    print(f"{len(todas)} edições em {args.arquivo}, intervalo {args.inicio} a {args.fim}\n")
+    print(f"{len(todas)} edições em {args.arquivo}, intervalo {inicio} a {fim}\n")
 
     # 1. Formato de cada registro.
-    checar_campos(todas, args.inicio, args.fim)
+    checar_campos(todas, inicio, fim)
 
     # As próximas checagens só fazem sentido com registros completos.
     completas = []
@@ -246,7 +259,7 @@ def main():
         if not da_fonte:
             continue  # nenhuma edição desta fonte no arquivo
         checar_numeracao(da_fonte, fonte)
-        checar_dias_uteis(da_fonte, fonte, args.inicio, args.fim)
+        checar_dias_uteis(da_fonte, fonte, inicio, fim)
         imprimir_resumo(da_fonte, fonte)
 
     # 4. Qualidade do texto.
