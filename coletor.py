@@ -122,15 +122,19 @@ def listar_macapa(data_inicio, data_fim):
     pagina = requisitar("GET", URL_MACAPA + "/diarios-oficiais/", "html").text
 
     achado_snapshot = re.search(r'wire:snapshot="([^"]*)"', pagina)
-    snapshot = html.unescape(achado_snapshot.group(1))  # troca &quot; por "
-
     achado_token = re.search(r'data-csrf="([^"]+)"', pagina)
+    # Se o site mudou, para com uma mensagem que diz o que sumiu (e não um erro do Python).
+    if not achado_snapshot or not achado_token:
+        raise RuntimeError("Macapá mudou: a página não tem mais o wire:snapshot ou o data-csrf do Livewire")
+    snapshot = html.unescape(achado_snapshot.group(1))  # troca &quot; por "
     token = achado_token.group(1)
 
-    # 2. Pede cada mês, como se clicasse em cada aba.
+    # 2. Pede cada mês, como se clicasse em cada aba, até o mês de hoje no horário
+    #    de Brasília (o relógio da máquina pode estar em outro fuso na virada do mês).
     edicoes = []
     mes_inicial = primeiro_dia_do_mes_anterior(data_inicio)
-    for ano, mes in listar_meses(mes_inicial, date.today()):
+    hoje_em_brasilia = datetime.now(FUSO_BRASILIA).date()
+    for ano, mes in listar_meses(mes_inicial, hoje_em_brasilia):
         snapshot, itens = pedir_mes_macapa(snapshot, token, ano, mes)
         print(f"macapa {mes:02d}/{ano}: {len(itens)} itens na aba")
 

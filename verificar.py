@@ -4,9 +4,11 @@ Como usar:
     python verificar.py                     # usa o intervalo da última coleta (dados/intervalo.json)
     python verificar.py --arquivo outro.jsonl
     python verificar.py --inicio 2026-09-30 --fim 2026-11-28   # intervalo fixo
+    python verificar.py --sem-rss           # não confere Macapá pelo RSS (sem internet)
 
 ERRO  = problema de verdade. Se houver algum, o script termina com código 1.
-AVISO = algo para uma pessoa conferir (foi feriado? a edição saiu depois?).
+AVISO = algo para uma pessoa conferir (a edição de hoje ainda vai sair?).
+INFO  = só informa (ex.: dia útil sem edição porque foi feriado).
 """
 
 import argparse
@@ -14,7 +16,20 @@ import hashlib
 import json
 import re
 import sys
+import time
+import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta
+
+import requests
+
+from feriados import motivo_sem_expediente
+
+# RSS de Macapá: um segundo caminho até a lista de edições, independente do
+# Livewire usado pelo coletor. 10 itens por página, do post mais novo ao mais antigo.
+URL_RSS_MACAPA = "https://macapa.ap.gov.br/diarios-oficiais/feed/?paged={}"
+LIMITE_PAGINAS_RSS = 60
+# Título do item. Ex.: "DIÁRIO OFICIAL Nº: 5427-03/12/2026" ou "... 5223-A-27/01/2026"
+TITULO_RSS = re.compile(r"(\d+(?:-[A-Z])?)-(\d{2}/\d{2}/\d{4})")
 
 CAMPOS_OBRIGATORIOS = ["fonte", "data", "numero", "tipo", "tipo_original", "url", "texto", "paginas", "coletado_em"]
 TIPOS_VALIDOS = ["normal", "extra", "suplemento"]
@@ -31,6 +46,7 @@ MINIMO_FRACAO_PALAVRAS_COMUNS = 0.15  # 15%
 # Listas onde as checagens vão anotando o que encontram.
 erros = []
 avisos = []
+infos = []
 
 
 # ------------------------------------------------------------------
@@ -158,26 +174,110 @@ def checar_numeracao(edicoes_da_fonte, fonte):
 
 
 def checar_dias_uteis(edicoes_da_fonte, fonte, inicio, fim):
-    """Lista os dias úteis sem edição.
+    """Todo dia útil sem edição precisa de um motivo (feriado ou decreto).
 
     A numeração não percebe se falta a primeira ou a última edição do
-    intervalo, nem diferencia feriado de edição perdida. Por isso é AVISO:
-    uma pessoa confere se cada dia foi feriado.
+    intervalo. Esta checagem percebe: cada dia útil sem edição é
+      - INFO,  se for feriado ou ponto facultativo conhecido (feriados.py);
+      - AVISO, se for o dia da coleta (a edição pode sair mais tarde);
+      - ERRO,  se não houver motivo: a edição foi perdida.
     """
     datas_com_edicao = set()
     for edicao in edicoes_da_fonte:
         datas_com_edicao.add(edicao["data"])
 
-    dias_sem_edicao = []
+    # Dia da coleta mais recente, no horário de Brasília (o coletado_em já vem com fuso).
+    dia_da_coleta = max(datetime.fromisoformat(e["coletado_em"]).date() for e in edicoes_da_fonte)
+
+    feriados, sem_motivo = [], []
     dia = inicio
     while dia <= fim:
         eh_dia_util = dia.weekday() < 5  # 0 = segunda ... 4 = sexta
         if eh_dia_util and dia.isoformat() not in datas_com_edicao:
-            dias_sem_edicao.append(dia.strftime("%d/%m"))
+            motivo = motivo_sem_expediente(fonte, dia)
+            if motivo:
+                feriados.append(f"{dia:%d/%m} {motivo}")
+            elif dia >= dia_da_coleta:
+                avisos.append(f"{fonte}: sem edição em {dia:%d/%m}, dia da coleta: ainda pode sair, rode de novo amanhã")
+            else:
+                sem_motivo.append(f"{dia:%d/%m}")
         dia = dia + timedelta(days=1)
 
-    if dias_sem_edicao:
-        avisos.append(f"{fonte}: dias úteis sem edição (feriado? confira): {', '.join(dias_sem_edicao)}")
+    if feriados:
+        infos.append(f"{fonte}: dias úteis sem edição, todos com motivo: {'; '.join(feriados)}")
+    if sem_motivo:
+        erros.append(f"{fonte}: dias úteis sem edição e sem feriado conhecido: {', '.join(sem_motivo)} "
+                     "(edição perdida, ou decreto que falta em feriados.py)")
+
+
+def listar_rss_macapa(inicio, fim):
+    """Lê o RSS de Macapá e devolve {número: data} das edições do intervalo.
+
+    O RSS vem em ordem de POST, não de edição (uma edição pode ser postada
+    dias depois). Por isso filtro pela data do título e só paro quando uma
+    página inteira é anterior ao intervalo.
+    """
+    no_intervalo = {}
+    for pagina in range(1, LIMITE_PAGINAS_RSS + 1):
+        time.sleep(2)  # pausa para não sobrecarregar o site
+        resposta = requests.get(URL_RSS_MACAPA.format(pagina), timeout=60,
+                                headers={"User-Agent": "verificador-diarios/1.0 (desafio tecnico)"})
+        resposta.raise_for_status()
+        # Mesmo cuidado do coletor: 200 com uma página HTML de erro não é RSS.
+        if "xml" not in resposta.headers.get("Content-Type", ""):
+            raise RuntimeError(f"página {pagina} do RSS não veio em XML")
+
+        itens = ET.fromstring(resposta.content).findall("./channel/item")
+        if not itens:
+            break  # acabaram as páginas
+
+        alguma_no_intervalo_ou_depois = False
+        for item in itens:
+            titulo = item.findtext("title", "")
+            encontrado = TITULO_RSS.search(titulo)
+            if not encontrado:
+                avisos.append(f"macapa: título do RSS fora do padrão, confira: {titulo!r}")
+                continue
+            numero = encontrado.group(1)
+            data_edicao = datetime.strptime(encontrado.group(2), "%d/%m/%Y").date()
+            if data_edicao >= inicio:
+                alguma_no_intervalo_ou_depois = True
+            if inicio <= data_edicao <= fim:
+                no_intervalo[numero] = data_edicao.isoformat()
+
+        if not alguma_no_intervalo_ou_depois:
+            return no_intervalo  # página toda anterior ao intervalo: já vimos tudo
+
+    raise RuntimeError(f"passei de {LIMITE_PAGINAS_RSS} páginas sem chegar ao início do intervalo")
+
+
+def checar_rss_macapa(edicoes_da_fonte, inicio, fim):
+    """Compara a coleta (feita pelo Livewire) com a lista do RSS (outro caminho).
+
+    Só no RSS   = o site publicou e o coletor não pegou: ERRO.
+    Só na coleta = o RSS não listou (pode ser falha do RSS): AVISO.
+    """
+    try:
+        rss = listar_rss_macapa(inicio, fim)
+    except (requests.RequestException, ET.ParseError, RuntimeError) as erro:
+        avisos.append(f"macapa: não consegui conferir pelo RSS ({erro})")
+        return
+
+    coletadas = {}
+    for edicao in edicoes_da_fonte:
+        coletadas[edicao["numero"]] = edicao["data"]
+
+    so_no_rss = sorted(set(rss) - set(coletadas))
+    so_na_coleta = sorted(set(coletadas) - set(rss))
+    datas_diferentes = sorted(n for n in set(rss) & set(coletadas) if rss[n] != coletadas[n])
+
+    print(f"macapa: RSS lista {len(rss)} edições no intervalo, a coleta tem {len(coletadas)}")
+    if so_no_rss:
+        erros.append(f"macapa: no RSS e não coletadas {so_no_rss}")
+    if so_na_coleta:
+        avisos.append(f"macapa: coletadas e ausentes do RSS, confira {so_na_coleta}")
+    if datas_diferentes:
+        erros.append(f"macapa: data diferente entre RSS e coleta {datas_diferentes}")
 
 
 def checar_texto(edicoes):
@@ -222,6 +322,7 @@ def main():
     parser.add_argument("--fim", type=date.fromisoformat, help="padrão: o da última coleta")
     parser.add_argument("--arquivo", default="dados/edicoes.jsonl")
     parser.add_argument("--intervalo", default="dados/intervalo.json", help="intervalo gravado pelo coletor.py")
+    parser.add_argument("--sem-rss", action="store_true", help="não confere Macapá pelo RSS (precisa de internet)")
     args = parser.parse_args()
 
     # Sem --inicio/--fim, usa o mesmo intervalo que o coletor.py usou.
@@ -257,16 +358,22 @@ def main():
             if edicao["fonte"] == fonte:
                 da_fonte.append(edicao)
         if not da_fonte:
-            continue  # nenhuma edição desta fonte no arquivo
+            # Pode ser coleta com --fonte de propósito, ou a fonte respondendo lista vazia.
+            avisos.append(f"{fonte}: nenhuma edição no arquivo (coletou só a outra fonte? se não, a fonte quebrou)")
+            continue
         checar_numeracao(da_fonte, fonte)
         checar_dias_uteis(da_fonte, fonte, inicio, fim)
         imprimir_resumo(da_fonte, fonte)
+        if fonte == "macapa" and not args.sem_rss:
+            checar_rss_macapa(da_fonte, inicio, fim)
 
     # 4. Qualidade do texto.
     checar_texto(completas)
 
     # Resultado final.
     print()
+    for info in infos:
+        print("INFO ", info)
     for aviso in avisos:
         print("AVISO", aviso)
     for erro in erros:
